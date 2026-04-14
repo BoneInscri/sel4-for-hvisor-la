@@ -1,0 +1,95 @@
+/*
+ * Copyright 2022, tyyteam(Qingtao Liu, Yang Lei, Yang Chen)
+ * qtliu@mail.ustc.edu.cn, le24@mail.ustc.edu.cn, chenyangcs@mail.ustc.edu.cn
+ * 
+ * Derived from:
+ * Copyright Linux Kernel Team
+ * SPDX-License-Identifier: GPL-2.0-only
+ *
+ * This file is derived from an intermediate build stage of the
+ * Linux kernel. The licenses of all input files to this process
+ * are compatible with GPL-2.0-only.
+ */
+
+/dts-v1/;
+
+/ {
+  #address-cells = <0x00000002>;
+  #size-cells = <0x00000002>;
+  compatible = "linux,dummy-loongson3";
+
+  chosen {
+    stdout-path = "serial0:115200n8";    
+    seL4,elfloader-devices ="serial0";
+		seL4,kernel-devices ="serial0";
+  };
+
+  aliases {
+		serial0 = "/serial@1fe001e0";
+  };
+
+
+  serial@1fe001e0 {
+    device_type = "serial";
+    compatible = "3A5000,loongson3A5000-uart";
+    reg = < 0x0 0x1fe001e0 0x0 0x10 >;
+    clock-frequency = < 50000000 >;
+    interrupts = < 72 >;
+    status = "okay";
+    pinctrl-names = "default";
+  };
+
+
+	cpus {
+		#size-cells = <0x00>;
+		#address-cells = <0x01>;
+
+		cpu-map {
+
+			socket0 {
+
+				core0 {
+					cpu = <0x8000>;
+				};
+			};
+		};
+
+		cpu@0 {
+			phandle = <0x8000>;
+			reg = <0x00>;
+			compatible = "loongarch,Loongson-3A5000";
+			device_type = "cpu";
+		};
+	};
+
+  memory@90000000 {
+    device_type = "memory";
+    reg = <0x00 0x90000000 0x00 0x30000000>;       
+  };
+
+  /* HyperAMP shared memory regions (reserved, not available to kernel allocator) */
+  reserved-memory {
+    #address-cells = <0x02>;
+    #size-cells = <0x02>;
+    ranges;
+
+    /* TX queue: Linux -> seL4, 16KB */
+    shm_tx_queue: shm@c0000000 {
+      reg = <0x00 0xc0000000 0x00 0x4000>;
+      no-map;
+    };
+
+    /* RX queue: seL4 -> Linux, 16KB */
+    shm_rx_queue: shm@c0004000 {
+      reg = <0x00 0xc0004000 0x00 0x4000>;
+      no-map;
+    };
+
+    /* Data region: 4MB */
+    shm_data: shm@c0008000 {
+      reg = <0x00 0xc0008000 0x00 0x400000>;
+      no-map;
+    };
+  };
+
+};
