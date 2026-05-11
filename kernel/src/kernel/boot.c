@@ -304,6 +304,16 @@ BOOT_CODE cap_t create_ShmemCommbuf_frame_cap(cap_t root_cnode_cap, cap_t pd_cap
     return cap;
 }
 
+/* HyperAMP: uncached 版本，用于 LoongArch 共享内存队列页，
+ * 保证 seL4 侧与 Linux 侧（mmap uncached）属性一致，避免缓存不一致。 */
+BOOT_CODE cap_t create_ShmemCommbuf_frame_cap_uncached(cap_t root_cnode_cap, cap_t pd_cap,
+                                                        vptr_t vptr, pptr_t pptr, uint32_t cap_slot)
+{
+    cap_t cap = create_mapped_it_frame_cap_uncached(pd_cap, pptr, vptr, IT_ASID);
+    write_slot(SLOT_PTR(pptr_of_cap(root_cnode_cap), cap_slot), cap);
+    return cap;
+}
+
 BOOT_CODE void create_bi_frame_cap(cap_t root_cnode_cap, cap_t pd_cap, vptr_t vptr)
 {
     /* create a cap of it and write it into the root CNode */

@@ -56,6 +56,8 @@ void create_domain_cap(cap_t root_cnode_cap);
 cap_t create_ipcbuf_frame_cap(cap_t root_cnode_cap, cap_t pd_cap, vptr_t vptr);
 cap_t create_ShmemCommbuf_frame_cap(cap_t root_cnode_cap, cap_t pd_cap,
                                      vptr_t vptr, pptr_t pptr, uint32_t cap_slot);
+cap_t create_ShmemCommbuf_frame_cap_uncached(cap_t root_cnode_cap, cap_t pd_cap,
+                                              vptr_t vptr, pptr_t pptr, uint32_t cap_slot);
 word_t calculate_extra_bi_size_bits(word_t extra_size);
 void populate_bi_frame(node_id_t node_id, word_t num_nodes, vptr_t ipcbuf_vptr,
                        word_t extra_bi_size_bits);
@@ -108,8 +110,8 @@ typedef struct {
     pptr_t boot_info;
     pptr_t extra_bi;
     pptr_t tcb;
-    pptr_t shm_root_queue;
-    pptr_t shm_sel4_queue;
+    pptr_t shm_root_queue[3];
+    pptr_t shm_sel4_queue[3];
 #ifdef CONFIG_KERNEL_MCS
     pptr_t sc;
 #endif

@@ -9,20 +9,38 @@
 #include <types.h>
 #include <api/failures.h>
 
-// 共享内存物理地址定义 16KB 队列
-// 与 Linux 端布局匹配 (统一使用 16KB 对齐)
+// HyperAMP 3通道共享内存布局 (LoongArch, 页大小 16KB = 0x4000)
+//
+// CH0: 0xC0000000 ~ 0xC01FFFFF (2MB)  TX(16KB) + RX(16KB) + Data(2MB-32KB)
+// CH1: 0xC0200000 ~ 0xC02FFFFF (1MB)  TX(16KB) + RX(16KB) + Data(1MB-32KB)
+// CH2: 0xC0300000 ~ 0xC03FFFFF (1MB)  TX(16KB) + RX(16KB) + Data(1MB-32KB)
+// 总占用: 0xC0000000 ~ 0xC0400000 = 4MB
+//
 // for 3A5000/3A6000
-// 物理地址定义 (与 kernel 配置匹配)
-#define SHM_TX_QUEUE_PADDR  0xC0000000UL
-#define SHM_RX_QUEUE_PADDR  0xC0004000UL
-#define SHM_DATA_PADDR      0xC0008000UL
 
-// HyperAMP 布局 (与 Linux 端和内核配置匹配)
-#define SHM_TX_QUEUE_SIZE       (4 * 4096)        // 16KB TX Queue
-#define SHM_RX_QUEUE_SIZE       (4 * 4096)        // 16KB RX Queue
-#define SHM_DATA_SIZE           (4 * 1024 * 1024)  // 4MB Data Region
+// CH0
+#define SHM_TX_QUEUE_PADDR      0xC0000000UL
+#define SHM_RX_QUEUE_PADDR      0xC0004000UL
+#define SHM_DATA_PADDR          0xC0008000UL
 
-// 虚拟地址定义
+// CH1
+#define SHM_CH1_TX_QUEUE_PADDR  0xC0200000UL
+#define SHM_CH1_RX_QUEUE_PADDR  0xC0204000UL
+#define SHM_CH1_DATA_PADDR      0xC0208000UL
+
+// CH2
+#define SHM_CH2_TX_QUEUE_PADDR  0xC0300000UL
+#define SHM_CH2_RX_QUEUE_PADDR  0xC0304000UL
+#define SHM_CH2_DATA_PADDR      0xC0308000UL
+
+// 队列和数据区大小
+#define SHM_TX_QUEUE_SIZE       (4 * 4096)                          // 16KB TX Queue
+#define SHM_RX_QUEUE_SIZE       (4 * 4096)                          // 16KB RX Queue
+#define SHM_DATA_SIZE           (2 * 1024 * 1024 - 2 * 4 * 4096)   // CH0 数据区 2MB-32KB
+#define SHM_CH1_DATA_SIZE       (1 * 1024 * 1024 - 2 * 4 * 4096)   // CH1 数据区 1MB-32KB
+#define SHM_CH2_DATA_SIZE       (1 * 1024 * 1024 - 2 * 4 * 4096)   // CH2 数据区 1MB-32KB
+
+// 虚拟地址定义 (CH0，兼容旧代码)
 #define SHM_TX_QUEUE_VADDR  (SHM_TX_QUEUE_PADDR + PPTR_BASE_OFFSET)
 #define SHM_RX_QUEUE_VADDR  (SHM_RX_QUEUE_PADDR + PPTR_BASE_OFFSET)
 #define SHM_DATA_VADDR      (SHM_DATA_PADDR + PPTR_BASE_OFFSET)

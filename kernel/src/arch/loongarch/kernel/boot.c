@@ -59,6 +59,21 @@ BOOT_CODE cap_t create_mapped_it_frame_cap(cap_t pd_cap, pptr_t pptr, vptr_t vpt
     return cap;
 }
 
+/* HyperAMP: uncached 版本，MAT=0 (SUC)，与 Linux mmap 属性一致 */
+BOOT_CODE cap_t create_mapped_it_frame_cap_uncached(cap_t pd_cap, pptr_t pptr, vptr_t vptr, asid_t asid)
+{
+    cap_t cap = cap_frame_cap_new(
+              asid,
+              pptr,
+              LOONGARCH_16K_Page,
+              wordFromVMRights(VMReadWrite),
+              0,
+              vptr
+          );
+    map_it_frame_cap_uncached(pd_cap, cap);
+    return cap;
+}
+
 BOOT_CODE static bool_t arch_init_freemem(region_t ui_reg,
                                           p_region_t dtb_p_reg,
                                           v_region_t it_v_reg,
@@ -227,6 +242,14 @@ static BOOT_CODE bool_t try_init_kernel(
     vptr_t shm_rx_queue_vaddr = 0;
     vptr_t shm_data_vaddr     = 0;
 
+    /* CH1 / CH2 virtual addresses (mapped via map_phys_to_vaddr, no cap needed) */
+    vptr_t shm_ch1_tx_vaddr = 0;
+    vptr_t shm_ch1_rx_vaddr = 0;
+    vptr_t shm_ch1_data_vaddr = 0;
+    vptr_t shm_ch2_tx_vaddr = 0;
+    vptr_t shm_ch2_rx_vaddr = 0;
+    vptr_t shm_ch2_data_vaddr = 0;
+
     p_region_t boot_mem_reuse_p_reg = ((p_region_t) {
         kpptr_to_paddr((void *)KERNEL_ELF_BASE), kpptr_to_paddr(ki_boot_end)
     });
@@ -303,12 +326,22 @@ static BOOT_CODE bool_t try_init_kernel(
     shm_tx_queue_vaddr = ROUND_UP(
         extra_bi_frame_vptr + (extra_bi_size_bits > 0 ? BIT(extra_bi_size_bits) : 0),
         PAGE_BITS);
-    shm_rx_queue_vaddr = shm_tx_queue_vaddr + BIT(PAGE_BITS);
-    shm_data_vaddr     = shm_rx_queue_vaddr + BIT(PAGE_BITS);
+    shm_rx_queue_vaddr  = shm_tx_queue_vaddr  + BIT(PAGE_BITS);
+    shm_data_vaddr      = shm_rx_queue_vaddr  + BIT(PAGE_BITS);
+
+    /* CH1: immediately after CH0 data region */
+    shm_ch1_tx_vaddr    = shm_data_vaddr      + SHM_DATA_SIZE;
+    shm_ch1_rx_vaddr    = shm_ch1_tx_vaddr    + BIT(PAGE_BITS);
+    shm_ch1_data_vaddr  = shm_ch1_rx_vaddr    + BIT(PAGE_BITS);
+
+    /* CH2: immediately after CH1 data region */
+    shm_ch2_tx_vaddr    = shm_ch1_data_vaddr  + SHM_CH1_DATA_SIZE;
+    shm_ch2_rx_vaddr    = shm_ch2_tx_vaddr    + BIT(PAGE_BITS);
+    shm_ch2_data_vaddr  = shm_ch2_rx_vaddr    + BIT(PAGE_BITS);
 
     v_region_t it_v_reg = {
         .start = ui_v_reg.start,
-        .end   = shm_data_vaddr + SHM_DATA_SIZE
+        .end   = shm_ch2_data_vaddr + SHM_CH2_DATA_SIZE
     };
     printf("it_v_reg: 0x%lx ~ 0x%lx\n",
            (unsigned long)it_v_reg.start, (unsigned long)it_v_reg.end);
@@ -429,19 +462,22 @@ static BOOT_CODE bool_t try_init_kernel(
 
     /* --- HyperAMP shared memory mapping --- */
     printf("HyperAMP: starting shm mapping\n");
-    rootserver.shm_root_queue = (pptr_t)paddr_to_pptr(SHM_TX_QUEUE_PADDR);
-    rootserver.shm_sel4_queue = (pptr_t)paddr_to_pptr(SHM_RX_QUEUE_PADDR);
+    rootserver.shm_root_queue[0] = (pptr_t)paddr_to_pptr(SHM_TX_QUEUE_PADDR);
+    rootserver.shm_sel4_queue[0] = (pptr_t)paddr_to_pptr(SHM_RX_QUEUE_PADDR);
 
-    shm_tx_cap = create_ShmemCommbuf_frame_cap(root_cnode_cap, it_pd_cap,
-                           shm_tx_queue_vaddr, rootserver.shm_root_queue,
+    /* CH0 TX/RX queue 也用 uncached 映射，与 Linux 侧 mmap 属性一致，
+     * 避免 seL4 cached 写入与 Linux uncached 读取之间的缓存不一致问题。
+     * cap slot 仍然写入，供用户态通过 cap 系统访问。 */
+    shm_tx_cap = create_ShmemCommbuf_frame_cap_uncached(root_cnode_cap, it_pd_cap,
+                           shm_tx_queue_vaddr, rootserver.shm_root_queue[0],
                            seL4_CapInitThreadShm_root_q);
     if (cap_get_capType(shm_tx_cap) == cap_null_cap) {
         printf("ERROR: could not create TX queue cap\n");
         return false;
     }
 
-    shm_rx_cap = create_ShmemCommbuf_frame_cap(root_cnode_cap, it_pd_cap,
-                           shm_rx_queue_vaddr, rootserver.shm_sel4_queue,
+    shm_rx_cap = create_ShmemCommbuf_frame_cap_uncached(root_cnode_cap, it_pd_cap,
+                           shm_rx_queue_vaddr, rootserver.shm_sel4_queue[0],
                            seL4_CapInitThreadShm_sel4_q);
     if (cap_get_capType(shm_rx_cap) == cap_null_cap) {
         printf("ERROR: could not create RX queue cap\n");
@@ -451,12 +487,40 @@ static BOOT_CODE bool_t try_init_kernel(
     map_phys_to_vaddr((pte_t *)rootserver.vspace,
                       SHM_DATA_PADDR, shm_data_vaddr, SHM_DATA_SIZE);
 
-    printf_green("[HyperAMP] TX queue:  paddr=0x%lx vaddr=0x%lx\n",
+    /* CH1 */
+    map_phys_to_vaddr((pte_t *)rootserver.vspace,
+                      SHM_CH1_TX_QUEUE_PADDR, shm_ch1_tx_vaddr, SHM_TX_QUEUE_SIZE);
+    map_phys_to_vaddr((pte_t *)rootserver.vspace,
+                      SHM_CH1_RX_QUEUE_PADDR, shm_ch1_rx_vaddr, SHM_RX_QUEUE_SIZE);
+    map_phys_to_vaddr((pte_t *)rootserver.vspace,
+                      SHM_CH1_DATA_PADDR, shm_ch1_data_vaddr, SHM_CH1_DATA_SIZE);
+
+    /* CH2 */
+    map_phys_to_vaddr((pte_t *)rootserver.vspace,
+                      SHM_CH2_TX_QUEUE_PADDR, shm_ch2_tx_vaddr, SHM_TX_QUEUE_SIZE);
+    map_phys_to_vaddr((pte_t *)rootserver.vspace,
+                      SHM_CH2_RX_QUEUE_PADDR, shm_ch2_rx_vaddr, SHM_RX_QUEUE_SIZE);
+    map_phys_to_vaddr((pte_t *)rootserver.vspace,
+                      SHM_CH2_DATA_PADDR, shm_ch2_data_vaddr, SHM_CH2_DATA_SIZE);
+
+    printf_green("[HyperAMP] CH0 TX:   paddr=0x%lx vaddr=0x%lx\n",
                  (unsigned long)SHM_TX_QUEUE_PADDR, (unsigned long)shm_tx_queue_vaddr);
-    printf_green("[HyperAMP] RX queue:  paddr=0x%lx vaddr=0x%lx\n",
+    printf_green("[HyperAMP] CH0 RX:   paddr=0x%lx vaddr=0x%lx\n",
                  (unsigned long)SHM_RX_QUEUE_PADDR, (unsigned long)shm_rx_queue_vaddr);
-    printf_green("[HyperAMP] Data 4MB:  paddr=0x%lx vaddr=0x%lx\n",
+    printf_green("[HyperAMP] CH0 Data: paddr=0x%lx vaddr=0x%lx\n",
                  (unsigned long)SHM_DATA_PADDR, (unsigned long)shm_data_vaddr);
+    printf_green("[HyperAMP] CH1 TX:   paddr=0x%lx vaddr=0x%lx\n",
+                 (unsigned long)SHM_CH1_TX_QUEUE_PADDR, (unsigned long)shm_ch1_tx_vaddr);
+    printf_green("[HyperAMP] CH1 RX:   paddr=0x%lx vaddr=0x%lx\n",
+                 (unsigned long)SHM_CH1_RX_QUEUE_PADDR, (unsigned long)shm_ch1_rx_vaddr);
+    printf_green("[HyperAMP] CH1 Data: paddr=0x%lx vaddr=0x%lx\n",
+                 (unsigned long)SHM_CH1_DATA_PADDR, (unsigned long)shm_ch1_data_vaddr);
+    printf_green("[HyperAMP] CH2 TX:   paddr=0x%lx vaddr=0x%lx\n",
+                 (unsigned long)SHM_CH2_TX_QUEUE_PADDR, (unsigned long)shm_ch2_tx_vaddr);
+    printf_green("[HyperAMP] CH2 RX:   paddr=0x%lx vaddr=0x%lx\n",
+                 (unsigned long)SHM_CH2_RX_QUEUE_PADDR, (unsigned long)shm_ch2_rx_vaddr);
+    printf_green("[HyperAMP] CH2 Data: paddr=0x%lx vaddr=0x%lx\n",
+                 (unsigned long)SHM_CH2_DATA_PADDR, (unsigned long)shm_ch2_data_vaddr);
     /* --- end HyperAMP --- */
 
     /* create the initial thread's ASID pool */
@@ -510,16 +574,27 @@ static BOOT_CODE bool_t try_init_kernel(
 
     /* Pass shm virtual addresses to userland via IPC buffer msg[2..4].
      * msg[0..1] may be overwritten by sel4runtime, so we use msg[2..4].
-     * Userland reads them with seL4_GetMR(2), seL4_GetMR(3), seL4_GetMR(4). */
+     * 3-channel layout: msg[2..10] = CH0_TX, CH0_RX, CH0_Data,
+     *                                CH1_TX, CH1_RX, CH1_Data,
+     *                                CH2_TX, CH2_RX, CH2_Data
+     * Userland reads them with seL4_GetMR(2) .. seL4_GetMR(10). */
     {
         word_t *ipcBuf = (word_t *)rootserver.ipc_buf;
-        ipcBuf[3] = shm_tx_queue_vaddr;
-        ipcBuf[4] = shm_rx_queue_vaddr;
-        ipcBuf[5] = shm_data_vaddr;
-        printf_green("[HyperAMP] IPC buf msg[2..4] = 0x%lx 0x%lx 0x%lx\n",
-                     (unsigned long)ipcBuf[3],
-                     (unsigned long)ipcBuf[4],
-                     (unsigned long)ipcBuf[5]);
+        ipcBuf[3]  = shm_tx_queue_vaddr;    /* CH0 TX  - seL4_GetMR(2) */
+        ipcBuf[4]  = shm_rx_queue_vaddr;    /* CH0 RX  - seL4_GetMR(3) */
+        ipcBuf[5]  = shm_data_vaddr;        /* CH0 Data- seL4_GetMR(4) */
+        ipcBuf[6]  = shm_ch1_tx_vaddr;      /* CH1 TX  - seL4_GetMR(5) */
+        ipcBuf[7]  = shm_ch1_rx_vaddr;      /* CH1 RX  - seL4_GetMR(6) */
+        ipcBuf[8]  = shm_ch1_data_vaddr;    /* CH1 Data- seL4_GetMR(7) */
+        ipcBuf[9]  = shm_ch2_tx_vaddr;      /* CH2 TX  - seL4_GetMR(8) */
+        ipcBuf[10] = shm_ch2_rx_vaddr;      /* CH2 RX  - seL4_GetMR(9) */
+        ipcBuf[11] = shm_ch2_data_vaddr;    /* CH2 Data- seL4_GetMR(10)*/
+        printf_green("[HyperAMP] IPC buf CH0: TX=0x%lx RX=0x%lx Data=0x%lx\n",
+                     (unsigned long)ipcBuf[3], (unsigned long)ipcBuf[4], (unsigned long)ipcBuf[5]);
+        printf_green("[HyperAMP] IPC buf CH1: TX=0x%lx RX=0x%lx Data=0x%lx\n",
+                     (unsigned long)ipcBuf[6], (unsigned long)ipcBuf[7], (unsigned long)ipcBuf[8]);
+        printf_green("[HyperAMP] IPC buf CH2: TX=0x%lx RX=0x%lx Data=0x%lx\n",
+                     (unsigned long)ipcBuf[9], (unsigned long)ipcBuf[10], (unsigned long)ipcBuf[11]);
     }
 
     ksNumCPUs = 1;

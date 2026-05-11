@@ -18,31 +18,52 @@
 #include "highspeed_proxy_frontend_sim.h"  // 前端协议栈模拟器
 
 /* ==================== 配置常量 ==================== */
-// for 3A5000/3A6000
-// 物理地址定义 (与 kernel 配置匹配)
-#define SHM_TX_QUEUE_PADDR  0xc0000000UL
-#define SHM_RX_QUEUE_PADDR  0xc0004000UL
-#define SHM_DATA_PADDR      0xc0008000UL
+// for 3A5000/3A6000 - 3通道布局 (页大小 16KB = 0x4000)
+// CH0: TX=0xC0000000, RX=0xC0004000, Data=0xC0008000 (2MB-32KB)
+// CH1: TX=0xC0200000, RX=0xC0204000, Data=0xC0208000 (1MB-32KB)
+// CH2: TX=0xC0300000, RX=0xC0304000, Data=0xC0308000 (1MB-32KB)
+// 总占用 4MB: 0xC0000000 ~ 0xC0400000
+#define SHM_TX_QUEUE_PADDR      0xc0000000UL
+#define SHM_RX_QUEUE_PADDR      0xc0004000UL
+#define SHM_DATA_PADDR          0xc0008000UL
 
-// HyperAMP 布局 (与 Linux 端和内核配置匹配)
-#define SHM_TX_QUEUE_SIZE       (4 * 4096)        // 16KB TX Queue
-#define SHM_RX_QUEUE_SIZE       (4 * 4096)        // 16KB RX Queue
-#define SHM_DATA_SIZE           (4 * 1024 * 1024)  // 4MB Data Region
+#define SHM_CH1_TX_QUEUE_PADDR  0xc0200000UL
+#define SHM_CH1_RX_QUEUE_PADDR  0xc0204000UL
+#define SHM_CH1_DATA_PADDR      0xc0208000UL
+
+#define SHM_CH2_TX_QUEUE_PADDR  0xc0300000UL
+#define SHM_CH2_RX_QUEUE_PADDR  0xc0304000UL
+#define SHM_CH2_DATA_PADDR      0xc0308000UL
+
+#define SHM_TX_QUEUE_SIZE       (4 * 4096)                        // 16KB TX Queue
+#define SHM_RX_QUEUE_SIZE       (4 * 4096)                        // 16KB RX Queue
+#define SHM_DATA_SIZE           (2 * 1024 * 1024 - 2 * 4 * 4096) // CH0 2MB-32KB
+#define SHM_CH1_DATA_SIZE       (1 * 1024 * 1024 - 2 * 4 * 4096) // CH1 1MB-32KB
+#define SHM_CH2_DATA_SIZE       (1 * 1024 * 1024 - 2 * 4 * 4096) // CH2 1MB-32KB
 
 #define ZONE_ID_LINUX           0
 #define ZONE_ID_SEL4            1
 
 /* ==================== 全局变量 ==================== */
 
-// HyperAMP 双向通信 - 正确的架构理解：
-// - seL4 运行前端协议栈 (Frontend)：负责生成请求，处理响应
-// - Linux 运行后端协议栈 (Backend)：负责转发请求到网络，返回响应
-//
-// - TX Queue (0xc0000000): seL4 → Linux (seL4 前端发送请求，Linux 后端接收)
-// - RX Queue (0xc0001000): Linux → seL4 (Linux 后端发送响应，seL4 前端接收)
-static volatile HyperampShmQueue *g_tx_queue = NULL;  // seL4 → Linux (seL4 写请求,Linux读)
-static volatile HyperampShmQueue *g_rx_queue = NULL;  // Linux → seL4 (seL4 读响应，Linux写)
-volatile void *g_data_region = NULL;  // 共享数据区 (4MB)
+// HyperAMP 3通道双向通信
+// TX Queue: seL4 → Linux (seL4 写请求, Linux 读)
+// RX Queue: Linux → seL4 (Linux 写响应, seL4 读)
+
+// CH0
+static volatile HyperampShmQueue *g_tx_queue = NULL;
+static volatile HyperampShmQueue *g_rx_queue = NULL;
+volatile void *g_data_region = NULL;
+
+// CH1
+static volatile HyperampShmQueue *g_ch1_tx_queue = NULL;
+static volatile HyperampShmQueue *g_ch1_rx_queue = NULL;
+volatile void *g_ch1_data_region = NULL;
+
+// CH2
+static volatile HyperampShmQueue *g_ch2_tx_queue = NULL;
+static volatile HyperampShmQueue *g_ch2_rx_queue = NULL;
+volatile void *g_ch2_data_region = NULL;
 
 static int g_message_count = 0;
 static int g_error_count = 0;
@@ -50,7 +71,7 @@ static int g_error_count = 0;
 /* 测试模式选择 */
 #define TEST_MODE_LISTEN    0  // 监听后端响应（原模式）
 #define TEST_MODE_FRONTEND  1  // 运行前端协议栈模拟器
-#define CURRENT_TEST_MODE   TEST_MODE_FRONTEND  // 纯监听模式，不发送测试消息
+#define CURRENT_TEST_MODE   TEST_MODE_LISTEN  // 纯监听模式，不发送测试消息
 
 /* ==================== 辅助函数 ==================== */
 
@@ -544,7 +565,13 @@ static int process_bulk_message(void *payload_ptr, size_t len)
     
     // 定位共享内存中的数据
     volatile uint8_t *data = (volatile uint8_t *)((uintptr_t)g_data_region + desc->offset);
-    
+
+    // [关键修复]：seL4 对通道内存的映射带有 NORMAL Cache 属性，
+    // 而 Linux 是 Uncached 直接写 RAM，处理前必须强制失效本地缓存，
+    // 否则 seL4 会取到 CPU 缓存中的垃圾旧数据。
+    // LoongArch 使用 dbar 0 全序屏障（hyperamp_shm_queue.h 中已定义）。
+    hyperamp_cache_invalidate((volatile void *)data, desc->length);
+
     // 根据 service_id 处理
     switch (desc->service_id) {
         case SERVICE_ENCRYPT:
@@ -653,8 +680,69 @@ static int process_bulk_message(void *payload_ptr, size_t len)
             break;
     }
     
+    // [关键修复]: 数据处理完成（在 CPU 缓存中）后，必须强制刷回 (Clean) 到物理内存 RAM，
+    // 否则 Uncached 模式的 Linux 读取时，依然会读到物理内存上老旧的垃圾数据。
+    // LoongArch 使用 dbar 0 全序屏障。
+    hyperamp_cache_clean((volatile void *)data, desc->length);
+
     return send_bulk_reply(desc);
 }
+/**
+ * @brief 轮询单个通道的 RX Queue 并处理消息
+ */
+static void poll_channel(
+    volatile HyperampShmQueue *rx_queue,
+    volatile void *data_region,
+    const char *ch_name)
+{
+    hyperamp_cache_invalidate(rx_queue, 64);
+
+    uint16_t rx_header = hyperamp_safe_read_u16(rx_queue, offsetof(HyperampShmQueue, header));
+    uint16_t rx_tail   = hyperamp_safe_read_u16(rx_queue, offsetof(HyperampShmQueue, tail));
+
+    if (rx_tail == rx_header) return;
+
+    char msg_buf[4096];
+    size_t msg_len = 0;
+
+    int ret = hyperamp_queue_dequeue(rx_queue, ZONE_ID_SEL4,
+                                     msg_buf, sizeof(msg_buf), &msg_len,
+                                     data_region);
+
+    if (ret != HYPERAMP_OK || msg_len < sizeof(HyperampMsgHeader)) {
+        g_error_count++;
+        printf("[seL4] [%s] Dequeue failed or invalid response\n", ch_name);
+        return;
+    }
+
+    g_message_count++;
+    HyperampMsgHeader *hdr = (HyperampMsgHeader *)msg_buf;
+    printf("\n[seL4] [%s] === Message #%d ===\n", ch_name, g_message_count);
+    printf("[seL4] Version: %u, Type: %u, Payload: %u bytes\n",
+           hdr->version, hdr->proxy_msg_type, hdr->payload_len);
+
+    void *payload_ptr = msg_buf + sizeof(HyperampMsgHeader);
+    size_t payload_len = hdr->payload_len;
+
+    int result;
+    if (hdr->proxy_msg_type == HYPERAMP_MSG_TYPE_BULK) {
+        result = process_bulk_message(payload_ptr, payload_len);
+    } else {
+        int service_id = (hdr->proxy_msg_type == HYPERAMP_MSG_TYPE_SERVICE)
+                         ? hdr->frontend_sess_id
+                         : hdr->proxy_msg_type + 10;
+        result = process_message(payload_ptr, payload_len, service_id,
+                                 hdr->frontend_sess_id, hdr->backend_sess_id);
+    }
+
+    if (result == HYPERAMP_OK) {
+        printf("[seL4] [%s] ✓ processed\n", ch_name);
+    } else {
+        g_error_count++;
+        printf("[seL4] [%s] ✗ failed\n", ch_name);
+    }
+}
+
 /**
  * @brief 发送回复消息到 Linux
  */
@@ -721,8 +809,8 @@ void hyperamp_server_main_loop(void)
     
     // seL4 自己初始化队列（对等通信架构）
     printf("[seL4] Initializing queues (seL4 as creator)...\n");
-    
-    // 配置 TX Queue (seL4 → Linux, seL4 写请求)
+
+    // ---- CH0 ----
     HyperampQueueConfig tx_config = {
         .map_mode = HYPERAMP_MAP_MODE_CONTIGUOUS_BOTH,
         .capacity = 256,
@@ -730,8 +818,6 @@ void hyperamp_server_main_loop(void)
         .phy_addr = SHM_TX_QUEUE_PADDR,
         .virt_addr = (uint64_t)g_tx_queue,
     };
-    
-    // 配置 RX Queue (Linux → seL4, seL4 读响应)
     HyperampQueueConfig rx_config = {
         .map_mode = HYPERAMP_MAP_MODE_CONTIGUOUS_BOTH,
         .capacity = 256,
@@ -739,11 +825,43 @@ void hyperamp_server_main_loop(void)
         .phy_addr = SHM_RX_QUEUE_PADDR,
         .virt_addr = (uint64_t)g_rx_queue,
     };
-    
+
+    // ---- CH1 ----
+    HyperampQueueConfig ch1_tx_config = {
+        .map_mode = HYPERAMP_MAP_MODE_CONTIGUOUS_BOTH,
+        .capacity = 256,
+        .block_size = 4096,
+        .phy_addr = SHM_CH1_TX_QUEUE_PADDR,
+        .virt_addr = (uint64_t)g_ch1_tx_queue,
+    };
+    HyperampQueueConfig ch1_rx_config = {
+        .map_mode = HYPERAMP_MAP_MODE_CONTIGUOUS_BOTH,
+        .capacity = 256,
+        .block_size = 4096,
+        .phy_addr = SHM_CH1_RX_QUEUE_PADDR,
+        .virt_addr = (uint64_t)g_ch1_rx_queue,
+    };
+
+    // ---- CH2 ----
+    HyperampQueueConfig ch2_tx_config = {
+        .map_mode = HYPERAMP_MAP_MODE_CONTIGUOUS_BOTH,
+        .capacity = 256,
+        .block_size = 4096,
+        .phy_addr = SHM_CH2_TX_QUEUE_PADDR,
+        .virt_addr = (uint64_t)g_ch2_tx_queue,
+    };
+    HyperampQueueConfig ch2_rx_config = {
+        .map_mode = HYPERAMP_MAP_MODE_CONTIGUOUS_BOTH,
+        .capacity = 256,
+        .block_size = 4096,
+        .phy_addr = SHM_CH2_RX_QUEUE_PADDR,
+        .virt_addr = (uint64_t)g_ch2_rx_queue,
+    };
+
     // 初始化 TX Queue (is_creator=1, seL4 作为创建者)
     printf("[seL4] About to initialize TX Queue at address %p\n", (void *)g_tx_queue);
     printf("[seL4] TX Queue should map to physical address: 0x%lx\n", SHM_TX_QUEUE_PADDR);
-    
+
     // 在初始化之前读取内存内容
     printf("[seL4] TX Queue BEFORE init (first 16 bytes): ");
     volatile uint8_t *tx_bytes_before = (volatile uint8_t *)g_tx_queue;
@@ -751,16 +869,16 @@ void hyperamp_server_main_loop(void)
         printf("%02x ", tx_bytes_before[i]);
     }
     printf("\n");
-    
+
     if (hyperamp_queue_init(g_tx_queue, &tx_config, 1) != HYPERAMP_OK) {
-        printf("[seL4] ERROR: Failed to initialize TX queue!\n");
+        printf("[seL4] ERROR: Failed to initialize CH0 TX queue!\n");
         return;
     }
-    printf("[seL4] TX Queue initialized\n");
-    
+    printf("[seL4] CH0 TX Queue initialized\n");
+
     /* 关键：失效缓存，确保打印的是从物理内存读取的最新数据 */
     hyperamp_cache_invalidate((volatile void *)g_tx_queue, 64);
-    
+
     // 在初始化之后读取内存内容
     printf("[seL4] TX Queue AFTER init (first 16 bytes): ");
     volatile uint8_t *tx_bytes_after = (volatile uint8_t *)g_tx_queue;
@@ -768,34 +886,59 @@ void hyperamp_server_main_loop(void)
         printf("%02x ", tx_bytes_after[i]);
     }
     printf("\n");
-    
     // 初始化 RX Queue
     printf("[seL4] About to initialize RX Queue at address %p\n", (void *)g_rx_queue);
-    
+
     printf("[seL4] RX Queue BEFORE init (first 16 bytes): ");
     volatile uint8_t *rx_bytes_before = (volatile uint8_t *)g_rx_queue;
     for (int i = 0; i < 16; i++) {
         printf("%02x ", rx_bytes_before[i]);
     }
     printf("\n");
-    
+
     if (hyperamp_queue_init(g_rx_queue, &rx_config, 1) != HYPERAMP_OK) {
         printf("[seL4] ERROR: Failed to initialize RX queue!\n");
         return;
     }
     printf("[seL4] RX Queue initialized\n");
-    
+
     /* 关键：失效缓存，确保打印的是从物理内存读取的最新数据 */
     hyperamp_cache_invalidate((volatile void *)g_rx_queue, 64);
-    
+
     printf("[seL4] RX Queue AFTER init (first 16 bytes): ");
     volatile uint8_t *rx_bytes_after = (volatile uint8_t *)g_rx_queue;
     for (int i = 0; i < 16; i++) {
         printf("%02x ", rx_bytes_after[i]);
     }
     printf("\n");
-    
+
     printf("[seL4] Both queues ready for communication\n");
+
+    // ---- 初始化 CH1 ----
+    if (hyperamp_queue_init(g_ch1_tx_queue, &ch1_tx_config, 1) != HYPERAMP_OK) {
+        printf("[seL4] ERROR: Failed to initialize CH1 TX queue!\n");
+        return;
+    }
+    if (hyperamp_queue_init(g_ch1_rx_queue, &ch1_rx_config, 1) != HYPERAMP_OK) {
+        printf("[seL4] ERROR: Failed to initialize CH1 RX queue!\n");
+        return;
+    }
+    hyperamp_cache_invalidate((volatile void *)g_ch1_tx_queue, 64);
+    hyperamp_cache_invalidate((volatile void *)g_ch1_rx_queue, 64);
+    printf("[seL4] CH1 queues initialized\n");
+
+    // ---- 初始化 CH2 ----
+    if (hyperamp_queue_init(g_ch2_tx_queue, &ch2_tx_config, 1) != HYPERAMP_OK) {
+        printf("[seL4] ERROR: Failed to initialize CH2 TX queue!\n");
+        return;
+    }
+    if (hyperamp_queue_init(g_ch2_rx_queue, &ch2_rx_config, 1) != HYPERAMP_OK) {
+        printf("[seL4] ERROR: Failed to initialize CH2 RX queue!\n");
+        return;
+    }
+    hyperamp_cache_invalidate((volatile void *)g_ch2_tx_queue, 64);
+    hyperamp_cache_invalidate((volatile void *)g_ch2_rx_queue, 64);
+    printf("[seL4] CH2 queues initialized\n");
     
     printf("[seL4] About to read queue metadata...\n");
     printf("[seL4] TX Queue address: %p\n", (void *)g_tx_queue);
@@ -851,81 +994,20 @@ void hyperamp_server_main_loop(void)
     }
     
     // 消息处理缓冲区
-    char msg_buf[4096];
-    size_t msg_len;
-    int i =0;
-    // 主循环：监听来自 Linux 后端的响应
+    int i = 0;
+    // 主循环：轮询三个通道的 RX Queue
     while (1) {
-        /* 关键：在读取队列状态前失效缓存，确保读取到 Linux 写入的最新数据 */
-        hyperamp_cache_invalidate(g_rx_queue, 64);
-        
-        // 检查 RX Queue 是否有来自 Linux 后端的响应
-        uint16_t rx_header = hyperamp_safe_read_u16(g_rx_queue,
-                                                     offsetof(HyperampShmQueue, header));
-        uint16_t rx_tail = hyperamp_safe_read_u16(g_rx_queue,
-                                                   offsetof(HyperampShmQueue, tail));
+        poll_channel(g_rx_queue,     g_data_region,     "CH0");
+        poll_channel(g_ch1_rx_queue, g_ch1_data_region, "CH1");
+        poll_channel(g_ch2_rx_queue, g_ch2_data_region, "CH2");
+
         i++;
-        if(i%100000==0){
-            printf("[seL4] RX Queue: header=%u, tail=%u\n", rx_header, rx_tail);
-            printf("[seL4] RX Queue: %p\n", g_rx_queue);
+        if (i % 100000 == 0) {
+            printf("[seL4] Polling CH0/CH1/CH2...\n");
         }
-        if (rx_tail != rx_header) {
-            // 有响应消息,出队
-            // 重要：数据区使用独立的共享内存区域 (0xDE002000)
-            volatile void *rx_data_base = g_data_region;  // 共享数据区
-            printf("debug: rx_header=%u, rx_tail=%u, rx_data_base=%p,msg_len=%zu,msg_buf=%p\n", rx_header, rx_tail, rx_data_base, msg_len, msg_buf);
-            int ret = hyperamp_queue_dequeue(g_rx_queue, ZONE_ID_SEL4,
-                                            msg_buf, sizeof(msg_buf), &msg_len,
-                                            rx_data_base);
-            
-            if (ret == HYPERAMP_OK && msg_len >= sizeof(HyperampMsgHeader)) {
-                g_message_count++;
-                
-                HyperampMsgHeader *hdr = (HyperampMsgHeader *)msg_buf;
-                printf("\n[seL4] === Response #%d from Backend ===\n", g_message_count);
-                printf("[seL4] Version: %u, Type: %u\n", hdr->version, hdr->proxy_msg_type);
-                printf("[seL4] Sessions: %u/%u\n", hdr->frontend_sess_id, hdr->backend_sess_id);
-                printf("[seL4] Payload: %u bytes\n", hdr->payload_len);
-                
-                // 提取载荷数据
-                void *payload_ptr = msg_buf + sizeof(HyperampMsgHeader);
-                size_t payload_len = hdr->payload_len;
-                
-                // 根据消息类型处理响应
-                int result;
-                if (hdr->proxy_msg_type == HYPERAMP_MSG_TYPE_BULK) {
-                    printf("[seL4] Received Bulk Transfer Request\n");
-                    result = process_bulk_message(payload_ptr, payload_len);
-                } else {
-                    int service_id;
-                    if (hdr->proxy_msg_type == HYPERAMP_MSG_TYPE_SERVICE) {
-                        service_id = hdr->frontend_sess_id; // For Service Call, frontend_sess_id holds Service ID
-                        printf("[seL4] Service Call: ID %d\n", service_id);
-                    } else {
-                        service_id = hdr->proxy_msg_type + 10;  // Mapping for original proxy types
-                    }
-    
-                    result = process_message(payload_ptr, payload_len, service_id,
-                                                 hdr->frontend_sess_id, hdr->backend_sess_id);
-                }
-                
-                if (result == HYPERAMP_OK) {
-                    printf("[seL4] ✓ Response processed successfully\n");
-                    // 真实场景：将响应交给 seL4 应用程序
-                } else {
-                    g_error_count++;
-                    printf("[seL4] ✗ Failed to process response\n");
-                }
-                
-                printf("[seL4] === Response processed ===\n\n");
-            } else {
-                g_error_count++;
-                printf("[seL4] Dequeue failed or invalid response\n");
-            }
-        }
-        
+
         // 简单延迟,避免过度占用 CPU
-        for (volatile int i = 0; i < 10000; i++);
+        for (volatile int j = 0; j < 10000; j++);
     }
 }
 
@@ -941,20 +1023,36 @@ int main(void)
     printf("================================================\n\n");
 
     // 从 IPC buffer msg[] 字段读取共享内存虚拟地址
-    // boot.c 写入 msg[2..4], 因为 sel4runtime 的 seL4_DebugNameThread
-    // 会将 "rootserver" 写入 msg[0..1]
+    // boot.c 写入 msg[2..10]，3通道布局：
+    //   CH0: TX=msg[2], RX=msg[3], Data=msg[4]
+    //   CH1: TX=msg[5], RX=msg[6], Data=msg[7]
+    //   CH2: TX=msg[8], RX=msg[9], Data=msg[10]
     //**不要在seL4_GetMR() 之前插入任何 seL4 系统调用，否则地址会被覆盖掉！！！
-    g_tx_queue    = (volatile HyperampShmQueue *)seL4_GetMR(2);  // TX: seL4 → Linux
-    g_rx_queue    = (volatile HyperampShmQueue *)seL4_GetMR(3);  // RX: Linux → seL4
-    g_data_region = (volatile void *)            seL4_GetMR(4);  // Data Region: 4MB
+    g_tx_queue      = (volatile HyperampShmQueue *)seL4_GetMR(2);
+    g_rx_queue      = (volatile HyperampShmQueue *)seL4_GetMR(3);
+    g_data_region   = (volatile void *)            seL4_GetMR(4);
+    g_ch1_tx_queue  = (volatile HyperampShmQueue *)seL4_GetMR(5);
+    g_ch1_rx_queue  = (volatile HyperampShmQueue *)seL4_GetMR(6);
+    g_ch1_data_region = (volatile void *)          seL4_GetMR(7);
+    g_ch2_tx_queue  = (volatile HyperampShmQueue *)seL4_GetMR(8);
+    g_ch2_rx_queue  = (volatile HyperampShmQueue *)seL4_GetMR(9);
+    g_ch2_data_region = (volatile void *)          seL4_GetMR(10);
 
-    printf("[seL4] Shared Memory Addresses (from IPC msg[2..4]):\n");
-    printf("  TX Queue (seL4->Linux): %p\n", (void *)g_tx_queue);
-    printf("  RX Queue (Linux->seL4): %p\n", (void *)g_rx_queue);
-    printf("  Data Region  :          %p\n", (void *)g_data_region);
-    
+    printf("[seL4] Shared Memory Addresses (from IPC msg[2..10]):\n");
+    printf("  CH0 TX  (seL4->Linux): %p\n", (void *)g_tx_queue);
+    printf("  CH0 RX  (Linux->seL4): %p\n", (void *)g_rx_queue);
+    printf("  CH0 Data:              %p\n", (void *)g_data_region);
+    printf("  CH1 TX  (seL4->Linux): %p\n", (void *)g_ch1_tx_queue);
+    printf("  CH1 RX  (Linux->seL4): %p\n", (void *)g_ch1_rx_queue);
+    printf("  CH1 Data:              %p\n", (void *)g_ch1_data_region);
+    printf("  CH2 TX  (seL4->Linux): %p\n", (void *)g_ch2_tx_queue);
+    printf("  CH2 RX  (Linux->seL4): %p\n", (void *)g_ch2_rx_queue);
+    printf("  CH2 Data:              %p\n", (void *)g_ch2_data_region);
+
     // 验证地址有效性
-    if (!g_tx_queue || !g_rx_queue || !g_data_region) {
+    if (!g_tx_queue || !g_rx_queue || !g_data_region ||
+        !g_ch1_tx_queue || !g_ch1_rx_queue || !g_ch1_data_region ||
+        !g_ch2_tx_queue || !g_ch2_rx_queue || !g_ch2_data_region) {
         printf("[seL4] ERROR: Invalid shared memory addresses!\n");
         return -1;
     }

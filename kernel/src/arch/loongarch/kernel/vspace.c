@@ -355,6 +355,19 @@ BOOT_CODE void map_it_frame_cap(cap_t vspace_cap, cap_t frame_cap)
     // sfence();
 }
 
+/* HyperAMP: uncached 版本，MAT=0 (SUC)，用于共享内存队列页 */
+BOOT_CODE void map_it_frame_cap_uncached(cap_t vspace_cap, cap_t frame_cap)
+{
+    pte_t *lvl1pt = PTE_PTR(pptr_of_cap(vspace_cap));
+    pte_t *frame_pptr = PTE_PTR(pptr_of_cap(frame_cap));
+    vptr_t frame_vptr = cap_frame_cap_get_capFMappedAddress(frame_cap);
+
+    lookupPTSlot_ret_t lu_ret = lookupPTSlot(lvl1pt, frame_vptr);
+    assert(lu_ret.ptBitsLeft == seL4_PageBits);
+
+    *lu_ret.ptSlot = user_pte_next_uncached(addrFromPPtr(frame_pptr));
+}
+
 BOOT_CODE cap_t create_unmapped_it_frame_cap(pptr_t pptr, bool_t use_large)
 {
     cap_t cap = cap_frame_cap_new(
